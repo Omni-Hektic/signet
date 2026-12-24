@@ -33,4 +33,4 @@ jobs:
           python3 ingest_pair_created.py --no-audit --catchup-tail 50
 
       - name: Keep Render Free API warm
-        run: curl -fsS --max-time 30 https://signet-api.onrender.com/health || true
+        run: curl -fsS --max-time 30 https://signet-api-i2v7.onrender.com/health || true
