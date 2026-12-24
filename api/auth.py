@@ -10,7 +10,10 @@ the service runs in OPEN mode so local/dev deployments work out of the box.
 """
 
 import os
+import json
 import logging
+import threading
+import urllib.request
 from datetime import datetime, timezone
 from typing import Optional
 
@@ -21,6 +24,27 @@ from api.db import db_available, get_db
 logger = logging.getLogger("signet.auth")
 
 PUBLIC_URL = os.getenv("SIGNET_PUBLIC_URL", "https://signet-api.onrender.com").rstrip("/")
+
+
+def _send_telegram_alert(text: str) -> None:
+    token = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
+    chat_id = os.getenv("TELEGRAM_CHAT_ID", "").strip()
+    if not token or not chat_id:
+        return
+
+    def _post():
+        try:
+            req = urllib.request.Request(
+                f"https://api.telegram.org/bot{token}/sendMessage",
+                data=json.dumps({"chat_id": chat_id, "text": text}).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            urllib.request.urlopen(req, timeout=5)
+        except Exception as e:
+            logger.warning(f"[auth] Telegram alert failed: {e}")
+
+    threading.Thread(target=_post, daemon=True).start()
 
 
 def _load_env_keys() -> set:
@@ -65,13 +89,13 @@ def validate_api_key(key: Optional[str]) -> bool:
     try:
         conn = get_db(readonly=False)
         row = conn.execute(
-            "SELECT active, expires_at FROM api_keys WHERE key = ?",
+            "SELECT active, expires_at, tier, label, requests_total FROM api_keys WHERE key = ?",
             (key,),
         ).fetchone()
         if not row:
             conn.close()
             return False
-        active, expires_at = row
+        active, expires_at, tier, label, requests_total = row
         if not active:
             conn.close()
             return False
@@ -84,12 +108,23 @@ def validate_api_key(key: Optional[str]) -> bool:
             except ValueError:
                 pass
         now_iso = datetime.now(timezone.utc).isoformat()
+        new_total = (requests_total or 0) + 1
         conn.execute(
-            "UPDATE api_keys SET requests_total = requests_total + 1, last_used_at = ? WHERE key = ?",
-            (now_iso, key),
+            "UPDATE api_keys SET requests_total = ?, last_used_at = ? WHERE key = ?",
+            (new_total, now_iso, key),
         )
         conn.commit()
         conn.close()
+
+        if new_total == 1:
+            _send_telegram_alert(
+                f"Signet API FIRST HIT!\nKey: {key}\nTier: {tier} ({label or 'unlabeled'})\nTime: {now_iso}"
+            )
+        elif new_total % 100 == 0:
+            _send_telegram_alert(
+                f"Signet API Milestone: {new_total} hits\nKey: {key} ({label or tier})"
+            )
+
         return True
     except Exception as e:
         logger.warning(f"[auth] DB key lookup error: {e}")
