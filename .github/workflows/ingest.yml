@@ -1,0 +1,36 @@
+name: Signet Pair Ingestion (Free Cron)
+
+on:
+  schedule:
+    - cron: "*/15 * * * *"
+  workflow_dispatch:
+
+jobs:
+  ingest:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install lightweight dependencies
+        run: pip install --no-cache-dir httpx requests
+
+      - name: Run PancakeSwap pair ingestion sweep into Turso
+        env:
+          TURSO_DATABASE_URL: ${{ secrets.TURSO_DATABASE_URL }}
+          TURSO_AUTH_TOKEN: ${{ secrets.TURSO_AUTH_TOKEN }}
+        run: |
+          if [ -z "$TURSO_DATABASE_URL" ] || [ -z "$TURSO_AUTH_TOKEN" ]; then
+            echo "TURSO_DATABASE_URL or TURSO_AUTH_TOKEN secret not set; skipping ingestion."
+            exit 0
+          fi
+          python3 ingest_pair_created.py --no-audit --catchup-tail 50
+
+      - name: Keep Render Free API warm
+        run: curl -fsS --max-time 30 https://signet-api.onrender.com/health || true

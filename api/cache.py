@@ -11,12 +11,15 @@ Supports:
 
 import os
 import json
+import time
 from typing import Dict, Any, Optional
 
 try:
     import redis
 except ImportError:
     redis = None
+
+from api.db import get_db, is_turso_enabled
 
 DEFAULT_CACHE_TTL = 86400  # 24 Hours
 
@@ -31,8 +34,11 @@ class SignetCacheManager:
         self._init_connection()
 
     def _init_connection(self):
-        if redis is None:
-            print("[*] redis-py not installed. Using local memory cache.")
+        if redis is None or not os.getenv("REDIS_URL"):
+            if is_turso_enabled():
+                print("[*] Using Turso scan_cache + local memory cache.")
+            else:
+                print("[*] redis-py not configured. Using local memory cache.")
             return
 
         try:
@@ -41,7 +47,7 @@ class SignetCacheManager:
             self.redis_client = client
             print(f"[+] Connected to Redis at {self.redis_url}")
         except Exception as e:
-            print(f"[-] Redis connection failed ({e}). Operating in memory fallback mode.")
+            print(f"[-] Redis connection failed ({e}). Operating in memory/Turso fallback mode.")
             self.redis_client = None
 
     @property
@@ -49,7 +55,8 @@ class SignetCacheManager:
         return self.redis_client is not None
 
     def get(self, address: str) -> Optional[Dict[str, Any]]:
-        addr_key = f"signet:scan:{address.lower()}"
+        addr_lower = address.lower()
+        addr_key = f"signet:scan:{addr_lower}"
         if self.redis_client:
             try:
                 raw = self.redis_client.get(addr_key)
@@ -58,8 +65,25 @@ class SignetCacheManager:
             except Exception as e:
                 print(f"[!] Redis GET error for {addr_key}: {e}")
         
-        # Check fallback
-        return self.fallback_memory.get(address.lower())
+        if addr_lower in self.fallback_memory:
+            return self.fallback_memory[addr_lower]
+
+        if is_turso_enabled():
+            try:
+                conn = get_db(readonly=True)
+                row = conn.execute(
+                    "SELECT report_json, updated_at FROM scan_cache WHERE address = ?",
+                    (addr_lower,),
+                ).fetchone()
+                conn.close()
+                if row:
+                    report = json.loads(row[0])
+                    self.fallback_memory[addr_lower] = report
+                    return report
+            except Exception as e:
+                print(f"[!] Turso scan_cache GET error for {addr_lower}: {e}")
+
+        return None
 
     def set(self, address: str, report: Dict[str, Any], ttl: int = DEFAULT_CACHE_TTL):
         addr_lower = address.lower()
@@ -72,6 +96,18 @@ class SignetCacheManager:
                 self.redis_client.set(addr_key, serialized, ex=ttl)
             except Exception as e:
                 print(f"[!] Redis SET error for {addr_key}: {e}")
+
+        if is_turso_enabled():
+            try:
+                conn = get_db(readonly=False)
+                conn.execute(
+                    "INSERT OR REPLACE INTO scan_cache (address, report_json, updated_at) VALUES (?, ?, ?)",
+                    (addr_lower, serialized, int(time.time())),
+                )
+                conn.commit()
+                conn.close()
+            except Exception as e:
+                print(f"[!] Turso scan_cache SET error for {addr_lower}: {e}")
         
         # Always update local memory store and byte counters
         self.fallback_memory[addr_lower] = report
@@ -79,18 +115,11 @@ class SignetCacheManager:
         self.key_count = max(self.key_count, len(self.fallback_memory))
 
     def __contains__(self, address: str) -> bool:
-        addr_lower = address.lower()
-        if self.redis_client:
-            try:
-                return bool(self.redis_client.exists(f"signet:scan:{addr_lower}"))
-            except Exception:
-                pass
-        return addr_lower in self.fallback_memory
+        return self.get(address) is not None
 
     def __len__(self) -> int:
         if self.redis_client:
             try:
-                # Count matching keys
                 keys = self.redis_client.keys("signet:scan:0x*")
                 if keys:
                     return len(keys)

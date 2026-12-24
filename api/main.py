@@ -47,8 +47,9 @@ from api.card import (
     render_trading_bot_payload
 )
 from api.cache import cache_manager
+from api.db import db_available, get_db
 from api.scanner import execute_cold_audit, REPORTS_DIR
-from api.auth import require_api_key
+from api.auth import PUBLIC_URL, require_api_key, validate_api_key
 
 JOB_TTL_SECONDS = 3600  # 1 Hour TTL
 
@@ -573,8 +574,56 @@ def get_presale_documentation():
             "launchpad": "pinksale | fourmeme | grafun | custom (optional, default: launchpad)",
             "callback_url": "https://... (optional webhook URL for notification)"
         },
-        "example_curl": "curl -X POST https://signet-api.fly.dev/v1/launchpad/presale -H 'Content-Type: application/json' -d '{\"token_address\": \"0x...\", \"launchpad\": \"pinksale\"}'",
-        "badge_embed_format": '<a href="https://signet-api.fly.dev/methodology"><img src="https://signet-api.fly.dev/v1/badge/{token_address}.svg" width="180" height="28" /></a>'
+        "example_curl": f"curl -X POST {PUBLIC_URL}/v1/launchpad/presale -H 'Content-Type: application/json' -d '{{\"token_address\": \"0x...\", \"launchpad\": \"pinksale\"}}'",
+        "badge_embed_format": f'<a href="{PUBLIC_URL}/methodology"><img src="{PUBLIC_URL}/v1/badge/{{token_address}}.svg" width="180" height="28" /></a>'
+    }
+
+@app.get("/pricing", tags=["Monetization"])
+def get_pricing():
+    """Signet commercial plans & sandbox onboarding."""
+    return {
+        "product": "Signet BSC Signature Security & Clean Pair Stream",
+        "sandbox": {
+            "name": "7-Day Sandbox Trial",
+            "price_usd": 0,
+            "key_prefix": "sandbox_test_7d",
+            "includes": ["GET /v1/feed/new-pairs", "WS /v1/feed/ws", "GET /v1/badge/{address}.svg"],
+        },
+        "plans": [
+            {
+                "id": "clean_pair_feed",
+                "name": "Clean Pair Stream Feed",
+                "price_monthly_usd": 499,
+                "target": "Trading Bots & Snipers",
+                "features": [
+                    "15-block finality WebSocket & REST pair stream",
+                    "Pre-resolved EIP-1167 / EIP-1967 / EIP-1822 proxy targets",
+                    "Canonical quote filtering (WBNB/USDT/USDC)",
+                ],
+            },
+            {
+                "id": "pro_bot_bundle",
+                "name": "Pro Bot Security Bundle",
+                "price_monthly_usd": 899,
+                "target": "Trading Bots & Analytics Desks",
+                "features": [
+                    "Everything in Clean Pair Stream Feed",
+                    "Priority SIG-01 / SIG-03 static audit verdicts",
+                    "Webhook callbacks on flagged contracts",
+                ],
+            },
+            {
+                "id": "launchpad_whitelabel",
+                "name": "Launchpad Transparency Badges",
+                "price_monthly_usd": 1499,
+                "target": "BSC Launchpads & Token Factories",
+                "features": [
+                    "White-label 180x28 SVG verification badges",
+                    "Presale cache-warming hook (POST /v1/launchpad/presale)",
+                    "Dedicated SLA & custom domain CNAME",
+                ],
+            },
+        ],
     }
 
 @app.post("/v1/launchpad/presale", tags=["Launchpad Integration"], dependencies=[Depends(require_api_key)])
@@ -643,13 +692,12 @@ def get_new_pairs_feed(
     limit: int = Query(50, ge=1, le=200, description="Number of pairs to return")
 ):
     """Clean Pair Stream: Real-time, de-duplicated new BSC pairs at 15-block finality."""
-    if not os.path.exists(DB_CACHE_PATH):
+    if not db_available(DB_CACHE_PATH):
         return {"timestamp": time.time(), "count": 0, "pairs": []}
 
     try:
-        conn = sqlite3.connect(f"file:{DB_CACHE_PATH}?mode=ro", uri=True)
+        conn = get_db(DB_CACHE_PATH, readonly=True)
         cursor = conn.cursor()
-        cursor.execute("PRAGMA busy_timeout = 3000;")
         
         where_clauses = []
         params = {"limit": limit}
@@ -744,18 +792,16 @@ async def websocket_feed_stream(
     - Server immediately pushes handshake + initial 5-pair snapshot
     - Server continuously pushes {"event": "new_pair", ...} as factory events are confirmed.
     """
-    from api.auth import AUTH_ENABLED, VALID_KEYS
     await websocket.accept()
     # Validate key before doing any real work
-    if AUTH_ENABLED:
-        if not api_key or api_key not in VALID_KEYS:
-            await websocket.send_json({
-                "event": "error",
-                "code": "unauthorized",
-                "message": "Valid api_key query parameter required. Connect as wss://host/v1/feed/ws?api_key=<key>"
-            })
-            await websocket.close(code=4001)
-            return
+    if not validate_api_key(api_key):
+        await websocket.send_json({
+            "event": "error",
+            "code": "unauthorized",
+            "message": "Valid api_key query parameter required. Connect as wss://host/v1/feed/ws?api_key=<key>"
+        })
+        await websocket.close(code=4001)
+        return
     
     filter_canonical = True
     last_sent_index = 0
@@ -772,10 +818,9 @@ async def websocket_feed_stream(
     
     # 2. Push initial 5-pair snapshot if database is present
     try:
-        if os.path.exists(DB_CACHE_PATH):
-            conn = sqlite3.connect(f"file:{DB_CACHE_PATH}?mode=ro", uri=True)
+        if db_available(DB_CACHE_PATH):
+            conn = get_db(DB_CACHE_PATH, readonly=True)
             cursor = conn.cursor()
-            cursor.execute("PRAGMA busy_timeout = 2000;")
             cursor.execute("""
                 SELECT 
                     pair_index, pair_address, target_token, quote_symbol, is_canonical, confirmation_block, discovered_at
@@ -848,11 +893,10 @@ async def websocket_feed_stream(
                 pass
 
             # Query for any new confirmed pairs
-            if os.path.exists(DB_CACHE_PATH):
+            if db_available(DB_CACHE_PATH):
                 try:
-                    conn = sqlite3.connect(f"file:{DB_CACHE_PATH}?mode=ro", uri=True)
+                    conn = get_db(DB_CACHE_PATH, readonly=True)
                     cursor = conn.cursor()
-                    cursor.execute("PRAGMA busy_timeout = 2000;")
                     canon_clause = "AND is_canonical = 1" if filter_canonical else ""
                     cursor.execute(f"""
                         SELECT 

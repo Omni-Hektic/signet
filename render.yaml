@@ -12,3 +12,9 @@ services:
         value: 10000
       - key: PYTHONUNBUFFERED
         value: "1"
+      - key: SIGNET_PUBLIC_URL
+        value: https://signet-api.onrender.com
+      - key: TURSO_DATABASE_URL
+        sync: false
+      - key: TURSO_AUTH_TOKEN
+        sync: false

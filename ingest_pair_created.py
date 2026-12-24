@@ -138,19 +138,22 @@ def init_ingest_state(conn: sqlite3.Connection) -> int:
             hourly_discovery_rate REAL
         )
     """)
-    # Ensure all columns exist for existing databases
-    cols = [r[1] for r in cursor.execute("PRAGMA table_info(discovered_pairs)").fetchall()]
-    if "quote_symbol" not in cols:
-        cursor.execute("ALTER TABLE discovered_pairs ADD COLUMN quote_symbol TEXT")
-    if "is_canonical" not in cols:
-        cursor.execute("ALTER TABLE discovered_pairs ADD COLUMN is_canonical INTEGER DEFAULT 1")
-    if "confirmation_block" not in cols:
-        cursor.execute("ALTER TABLE discovered_pairs ADD COLUMN confirmation_block INTEGER")
-    
-    # Enable WAL mode and feed index optimizations
-    cursor.execute("PRAGMA journal_mode = WAL;")
-    cursor.execute("CREATE INDEX IF NOT EXISTS idx_discovered_pairs_feed ON discovered_pairs (is_canonical, pair_index DESC);")
-    cursor.execute("CREATE INDEX IF NOT EXISTS idx_discovered_pairs_idx ON discovered_pairs (pair_index DESC);")
+    from api.db import ensure_schema, is_turso_enabled
+    if is_turso_enabled():
+        ensure_schema(conn)
+    else:
+        # Ensure all columns exist for existing local SQLite databases
+        cols = [r[1] for r in cursor.execute("PRAGMA table_info(discovered_pairs)").fetchall()]
+        if "quote_symbol" not in cols:
+            cursor.execute("ALTER TABLE discovered_pairs ADD COLUMN quote_symbol TEXT")
+        if "is_canonical" not in cols:
+            cursor.execute("ALTER TABLE discovered_pairs ADD COLUMN is_canonical INTEGER DEFAULT 1")
+        if "confirmation_block" not in cols:
+            cursor.execute("ALTER TABLE discovered_pairs ADD COLUMN confirmation_block INTEGER")
+        # Enable WAL mode and feed index optimizations
+        cursor.execute("PRAGMA journal_mode = WAL;")
+        cursor.execute("CREATE INDEX IF NOT EXISTS idx_discovered_pairs_feed ON discovered_pairs (is_canonical, pair_index DESC);")
+        cursor.execute("CREATE INDEX IF NOT EXISTS idx_discovered_pairs_idx ON discovered_pairs (pair_index DESC);")
 
     # Initialize Tier 2 telemetry counters
     cursor.execute("INSERT OR IGNORE INTO ingest_state (key, value) VALUES ('tier2_evaluated', 0)")
@@ -227,7 +230,7 @@ def log_hourly_telemetry(conn: sqlite3.Connection):
         print(f"   ✅ [COGS SAFE] Trigger rate {trigger_rate:.2f}% is safely below 10.0% budget cap.")
     print("="*70 + "\n")
 
-def process_new_pairs(conn: sqlite3.Connection, auto_audit: bool = True) -> Tuple[int, int]:
+def process_new_pairs(conn: sqlite3.Connection, auto_audit: bool = True, catchup_tail: int = 0) -> Tuple[int, int]:
     """Polls for newly created pairs on PancakeSwap confirmed by 15 blocks."""
     last_index = init_ingest_state(conn)
 
@@ -243,6 +246,12 @@ def process_new_pairs(conn: sqlite3.Connection, auto_audit: bool = True) -> Tupl
 
     if safe_total_pairs <= last_index:
         return 0, 0
+
+    if catchup_tail > 0 and (safe_total_pairs - last_index) > catchup_tail:
+        skipped = (safe_total_pairs - catchup_tail) - last_index
+        last_index = safe_total_pairs - catchup_tail
+        print(f"[*] Catch-up cap active: skipping {skipped} stale pairs, resuming at index {last_index}.")
+        update_ingest_state(conn, last_index)
 
     new_pairs_count = safe_total_pairs - last_index
     print(f"[*] Found {new_pairs_count} confirmed new pairs on PancakeSwap (index {last_index} to {safe_total_pairs - 1}, confirmed at block #{safe_block_num} [-{CONFIRMATION_DEPTH_BLOCKS} blocks]).")
@@ -344,11 +353,14 @@ def main():
     parser.add_argument("--daemon", action="store_true", help="Run continuously as background daemon")
     parser.add_argument("--interval", type=int, default=5, help="Polling interval in seconds")
     parser.add_argument("--no-audit", action="store_true", help="Enqueue only, do not run immediate audit")
+    parser.add_argument("--catchup-tail", type=int, default=0, help="If behind by more than N pairs, jump to latest N")
     args = parser.parse_args()
 
-    conn = init_db("audit_cache.db")
+    from api.db import get_db, is_turso_enabled
+    conn = get_db(readonly=False) if is_turso_enabled() else init_db("audit_cache.db")
     print("=== Signet PancakeSwap Factory Ingestion Worker ===")
     print(f"Factory Address: {PANCAKESWAP_V2_FACTORY}")
+    print(f"Backend: {'Turso HTTP' if is_turso_enabled() else 'Local SQLite'}")
     
     # Ensure tables and state exist
     init_ingest_state(conn)
@@ -365,7 +377,7 @@ def main():
         print(f"[*] Starting continuous daemon mode (polling every {args.interval}s)...")
         while True:
             try:
-                proc, dupes = process_new_pairs(conn, auto_audit=not args.no_audit)
+                proc, dupes = process_new_pairs(conn, auto_audit=not args.no_audit, catchup_tail=args.catchup_tail)
                 if proc > 0:
                     print(f"[+] Swept {proc} tokens (skipped {dupes} duplicates).")
             except Exception as e:
@@ -382,7 +394,7 @@ def main():
             time.sleep(args.interval)
     else:
         print("[*] Running single polling sweep...")
-        processed, dupes = process_new_pairs(conn, auto_audit=not args.no_audit)
+        processed, dupes = process_new_pairs(conn, auto_audit=not args.no_audit, catchup_tail=args.catchup_tail)
         print(f"[+] Ingestion sweep finished. Processed {processed} new tokens (skipped {dupes} duplicates).")
 
 if __name__ == "__main__":
