@@ -16,20 +16,44 @@ Workflow:
 
 import os
 import sys
+import json
 import time
 import sqlite3
 import argparse
+import urllib.request
 from datetime import datetime, timezone
 from typing import Optional, List, Tuple
 
 # Ensure package imports
 sys.path.insert(0, os.path.abspath(os.path.dirname(__file__)))
 
-from solidity_auditor.tools.fetch_and_audit import rpc_call, init_db
+from solidity_auditor.tools.fetch_and_audit import rpc_call, init_db, resolve_proxy
 from api.cache import cache_manager
 from api.scanner import execute_cold_audit
 
 PANCAKESWAP_V2_FACTORY = "0xcA143Ce32Fe78f1f7019d7d551a6402fC5350c73"
+SIGNET_PUBLIC_URL = os.getenv("SIGNET_PUBLIC_URL", "https://signet-api-i2v7.onrender.com").rstrip("/")
+TELEGRAM_ALERT_MIN_LIQ_USD = float(os.getenv("SIGNET_ALERT_MIN_LIQ_USD", "5000.0"))
+
+
+def post_telegram_message(chat_id: str, text: str) -> None:
+    token = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
+    if not token or not chat_id:
+        return
+    try:
+        req = urllib.request.Request(
+            f"https://api.telegram.org/bot{token}/sendMessage",
+            data=json.dumps({
+                "chat_id": chat_id,
+                "text": text,
+                "disable_web_page_preview": True,
+            }).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        urllib.request.urlopen(req, timeout=5)
+    except Exception as e:
+        print(f"    [!] Telegram post error ({chat_id}): {e}")
 
 # Common base/quote tokens on BSC to exclude from being treated as the new token
 CANONICAL_QUOTE_TOKENS = {
@@ -339,6 +363,33 @@ def process_new_pairs(conn: sqlite3.Connection, auto_audit: bool = True, catchup
                     print(f"    [!] Audit error for {target_token}: {e}")
             elif not meets_tier2_criteria:
                 print(f"    [-] Tier 2 Gating SKIPPED (Est. Liq: ${liq_usd:,.2f} < ${MIN_TIER2_LIQUIDITY_USD:,.2f} or non-canonical). COGS preserved.")
+
+            public_channel = os.getenv("TELEGRAM_PUBLIC_CHANNEL", "").strip()
+            if public_channel and is_canonical == 1 and liq_usd >= TELEGRAM_ALERT_MIN_LIQ_USD:
+                try:
+                    proxy_info = resolve_proxy(target_token)
+                except Exception:
+                    proxy_info = {"isProxy": False}
+                is_proxy = bool(proxy_info.get("isProxy"))
+                if is_proxy or liq_usd >= MIN_TIER2_LIQUIDITY_USD:
+                    if is_proxy:
+                        ptype = proxy_info.get("type") or "Proxy"
+                        impl = proxy_info.get("implementation") or "unknown"
+                        header = f"🛡️ Signet BSC Catch — {ptype} Proxy Detected"
+                        impl_line = f"\nImpl: {impl}"
+                    else:
+                        header = "⚡ Signet BSC Catch — High-Liquidity Launch"
+                        impl_line = ""
+                    msg = (
+                        f"{header}\n"
+                        f"Token: {target_token}\n"
+                        f"Pair: {pair_addr} ({quote_symbol}) · Est. Liq: ${liq_usd:,.0f}"
+                        f"{impl_line}\n"
+                        f"BscScan: https://bscscan.com/token/{target_token}\n"
+                        f"Badge: {SIGNET_PUBLIC_URL}/v1/badge/{target_token}.svg\n"
+                        f"API & 7-Day Trial: {SIGNET_PUBLIC_URL}/pricing"
+                    )
+                    post_telegram_message(public_channel, msg)
 
             processed += 1
         
