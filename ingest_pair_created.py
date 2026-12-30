@@ -366,33 +366,32 @@ def process_new_pairs(conn: sqlite3.Connection, auto_audit: bool = True, catchup
                 print(f"    [-] Tier 2 Gating SKIPPED (Est. Liq: ${liq_usd:,.2f} < ${MIN_TIER2_LIQUIDITY_USD:,.2f} or non-canonical). COGS preserved.")
 
             public_channel = os.getenv("TELEGRAM_PUBLIC_CHANNEL", "").strip()
-            if public_channel and is_canonical == 1 and tg_posts_sent < 5:
+            if public_channel and is_canonical == 1 and tg_posts_sent < 5 and liq_usd >= TELEGRAM_ALERT_MIN_LIQ_USD:
                 try:
                     proxy_info = resolve_proxy(target_token)
                 except Exception:
                     proxy_info = {"isProxy": False}
                 is_proxy = bool(proxy_info.get("isProxy"))
-                if is_proxy or liq_usd >= TELEGRAM_ALERT_MIN_LIQ_USD:
-                    liq_display = f"${liq_usd:,.0f}" if liq_usd > 0 else "$0 (Pre-LP)"
-                    if is_proxy:
-                        ptype = proxy_info.get("type") or "Proxy"
-                        impl = proxy_info.get("implementation") or "unknown"
-                        header = f"🛡️ Signet BSC Catch — {ptype} Proxy Detected"
-                        impl_line = f"\nImpl: {impl}"
-                    else:
-                        header = "⚡ Signet BSC Catch — High-Liquidity Launch"
-                        impl_line = ""
-                    msg = (
-                        f"{header}\n"
-                        f"Token: {target_token}\n"
-                        f"Pair: {pair_addr} ({quote_symbol}) · Est. Liq: {liq_display}"
-                        f"{impl_line}\n"
-                        f"BscScan: https://bscscan.com/token/{target_token}\n"
-                        f"Badge: {SIGNET_PUBLIC_URL}/v1/badge/{target_token}.svg\n"
-                        f"API & 7-Day Trial: {SIGNET_PUBLIC_URL}/pricing"
-                    )
-                    post_telegram_message(public_channel, msg)
-                    tg_posts_sent += 1
+                liq_display = f"${liq_usd:,.0f}" if liq_usd > 0 else "$0 (Pre-LP)"
+                if is_proxy:
+                    ptype = proxy_info.get("type") or "Proxy"
+                    impl = proxy_info.get("implementation") or "unknown"
+                    header = f"🛡️ Signet BSC Catch — {ptype} Proxy Detected"
+                    impl_line = f"\nImpl: {impl}"
+                else:
+                    header = "⚡ Signet BSC Catch — High-Liquidity Launch"
+                    impl_line = ""
+                msg = (
+                    f"{header}\n"
+                    f"Token: {target_token}\n"
+                    f"Pair: {pair_addr} ({quote_symbol}) · Est. Liq: {liq_display}"
+                    f"{impl_line}\n"
+                    f"BscScan: https://bscscan.com/token/{target_token}\n"
+                    f"Badge: {SIGNET_PUBLIC_URL}/v1/badge/{target_token}.svg\n"
+                    f"API & 7-Day Trial: {SIGNET_PUBLIC_URL}/pricing"
+                )
+                post_telegram_message(public_channel, msg)
+                tg_posts_sent += 1
 
             processed += 1
         
